@@ -5,12 +5,11 @@ Updated: 2026-08-09
 
 ## Confirmed Decisions（2026-08-09）
 
-1. **本地模型仅 Android FFI（llama.cpp GGUF）**：Android 上通过 FFI 直接加载 libllama.so 跑 GGUF，写文章完全离线；非 Android 平台本地模型不可用并给出提示。不做 Ollama 兜底通道（Android 端 Ollama 服务端部署不现实）。
-2. **第一批优先交付 Agent 工作台 + 思考模式**：真实思考模式（reasoning 透传 + 渲染）与面向任务的 Agent 工作台先行。
-3. **模型配置全局共享**：`ai_models.json` 保持全局；对话历史、长期记忆、工具作用域按站点隔离。
-4. **多站点隔离**：对话历史文件扩展为 `ai_chat_{siteId}_{sessionType}.json`；dispatcher 按站点持有上下文实例。
-5. **Agent 工作台 UI：独立工作台页，复用现有 AiChatPanel 对话能力**：新增 Agent 工作台页面作为入口，在其外层加任务头（附件/工作区/文件变更/任务状态），对话区复用 AiChatPanel。
-6. **长期记忆与角色体系：全量实现**：角色卡（绑定模型/记忆空间/工具包/Skill/MCP、Tavern JSON/PNG 兼容、导入导出备份）+ 多角色群聊 UI（@ 交互、角色间协作）一次性实现。
+1. **第一批优先交付 Agent 工作台 + 思考模式**：真实思考模式（reasoning 透传 + 渲染）与面向任务的 Agent 工作台先行。
+2. **模型配置全局共享**：`ai_models.json` 保持全局；对话历史、长期记忆、工具作用域按站点隔离。
+3. **多站点隔离**：对话历史文件扩展为 `ai_chat_{siteId}_{sessionType}.json`；dispatcher 按站点持有上下文实例。
+4. **Agent 工作台 UI：独立工作台页，复用现有 AiChatPanel 对话能力**：新增 Agent 工作台页面作为入口，在其外层加任务头（附件/工作区/文件变更/任务状态），对话区复用 AiChatPanel。
+5. **长期记忆与角色体系：全量实现**：角色卡（绑定模型/记忆空间/工具包/Skill/MCP、Tavern JSON/PNG 兼容、导入导出备份）+ 多角色群聊 UI（@ 交互、角色间协作）一次性实现。
 
 ## Description
 
@@ -19,8 +18,7 @@ Updated: 2026-08-09
 1. **思考模式真实生效**：`AiModelEntity.thinkingEnabled` 从预留字段变为驱动请求体参数的开关；`ToolCallResponse` 携带 `reasoningContent`，对话界面独立渲染推理过程。
 2. **Agent 任务工作台**：任务绑定（附件 + 工作区 + 目标）、工具执行时间线、文件变更追踪与 Diff 预览、多轮续跑、断点恢复。
 3. **多站点隔离修复**：对话历史按站点分区、dispatcher 上下文实例按站点持有。
-4. **本地模型通道**：llama.cpp GGUF 通过 Android FFI 加载，作为新 Provider 纳入现有模型路由。
-5. **密钥池与模型路由**：同提供商多 Key 轮转、按任务类型路由、连接测试。
+4. **密钥池与模型路由**：同提供商多 Key 轮转、按任务类型路由、连接测试。
 
 ## Architecture
 
@@ -33,7 +31,6 @@ graph TD
     D --> F["OpenAI Chat"]
     D --> G["OpenAI Responses"]
     D --> H["Anthropic"]
-    D --> I["LocalLlamaProvider(llama.cpp FFI)"]
     B --> J["ToolExecutor"]
     J --> K["BuiltinTools / Skill / MCP"]
     C --> L["附件管理器"]
@@ -46,7 +43,6 @@ graph TD
 
 - **AiRequestDispatcher 改造为按站点实例化**：由全局单例改为 `SiteDispatcherManager` 按 `siteId` 维护实例池，切换站点获取对应实例，消除串场。
 - **思考模式贯穿请求层**：`AiService` 三协议增加 reasoning 参数注入与 `reasoning_content` 解析，`ToolCallResponse` 增加 `reasoningContent` 字段。
-- **本地模型走统一 Provider 抽象**：`LocalLlamaProvider` 实现与云模型相同的 `completeWithTools` 接口，纳入 `AiModelManager` 的 provider 枚举与路由。
 - **工作台是会话的编排层**：`TaskModel` 持有多轮消息、附件引用、工具执行记录、文件变更清单，序列化到 `task_{siteId}_{taskId}.json`。
 
 ## Components and Interfaces
@@ -60,7 +56,6 @@ graph TD
 | openai_chat | `reasoning_effort: low/medium/high`（或 deepseek `thinking` 开关） | `_completeWithToolsOpenAIChat` body（第 836 行附近） |
 | openai_responses | `reasoning: {effort: ...}` | `_completeWithToolsOpenAIResponses` |
 | anthropic | `thinking: {type: "enabled", budget_tokens: N}` | `_completeWithToolsAnthropic` |
-| llama.cpp | `"thinking"` 状态透传 | `LocalLlamaProvider` |
 
 `thinkingEnabled` 由 `AiModelEntity` 携带，dispatcher 构造请求时读取并传入 AiService。
 
@@ -123,30 +118,7 @@ class SiteDispatcherManager {
 - 对话历史持久化键：`ai_chat_{siteId}_{sessionType.name}.json`（无 siteId 的旧文件兼容迁移：若存在旧文件，读入后首次保存时写入新站点文件）
 - `McpRuntime.siteId`、`BuiltinTools.siteCredentials` 保持按站点注入，`ToolScope.sitePrivate` 过滤逻辑不变
 
-### 4. 本地模型（llama.cpp GGUF）
-
-新增 `lib/core/ai/local_llama_provider.dart`：
-
-```dart
-class LocalLlamaProvider {
-  // Android FFI 入口（通过 dart:ffi 加载 libllama.so）
-  Future<String> generate({
-    required String modelPath,     // GGUF 文件路径
-    required List<Map<String, dynamic>> messages,
-    double temperature = 0.7,
-    int maxTokens = 2048,
-    bool thinking = false,
-    void Function(String)? onChunk, // 流式回调
-  });
-}
-```
-
-- **模型文件管理**：`lib/services/gguf_model_service.dart` —— 扫描下载目录/应用私有目录中的 `.gguf` 文件，登记到 `local_models.json`（名称、路径、参数量、量化类型、上下文大小）
-- **Android 集成**：`android/app/src/main/jniLibs/` 放置 `libllama.so` + `llama.h`；FFI 加载；**仅 Android 可用**，iOS/桌面平台检测到本地模型时提示「本地模型仅在 Android 可用」
-- **接入模型路由**：`AiProvider` 增加 `local` 枚举；`AiModelEntity` 以 `apiBase=local://`、`apiKey=空`、`modelId=gguf文件名` 形式入列表；`AiService` 检测到 local provider 时走 `LocalLlamaProvider`；不做 Ollama 兜底通道
-- 写文章场景：1.5B-7B Q4_K_M 量化 GGUF 即可离线生成，纳入 `general` 任务组
-
-### 5. 密钥池与模型路由增强
+### 4. 密钥池与模型路由增强
 
 - `AiModelEntity` 增加 `List<String> keyPool`（同提供商多 Key）；`AiModelManager` 增加轮转分配与失败剔除（连续 3 次失败暂移出池）
 - 按任务类型路由：`AiRequestDispatcher` 从 `AiModelProbeService.getPriorityQueue` 按 `group` 过滤（code/general/longtext），路由逻辑已在 `getEnabled` 支持 group 过滤，增强为「优先本组模型，组内按延迟排序」
@@ -163,8 +135,6 @@ final InterfaceType interfaceType;
 
 // 新增字段
 final List<String> keyPool;      // 密钥池
-final bool isLocalModel;         // 本地 GGUF 模型
-final String? localModelPath;    // GGUF 文件路径
 ```
 
 ### ToolCallResponse 扩展（lib/services/ai_service.dart）
@@ -197,7 +167,6 @@ class FileChange {
 |------|------|------|
 | `ai_chat_{siteId}_{sessionType}.json` | StorageService root | 按站点分区的对话历史 |
 | `task_{siteId}_{taskId}.json` | StorageService root | Agent 任务状态（断点恢复） |
-| `local_models.json` | StorageService root | 本地 GGUF 模型登记 |
 | `ai_models.json` | StorageService root | 保持全局共享（含 keyPool 字段） |
 
 ## Correctness Properties
@@ -206,10 +175,9 @@ class FileChange {
 2. `reasoning_content` SHALL 独立于正文渲染，正文 SHALL NOT 混入推理文本。
 3. 站点 A/B 的对话历史 SHALL 分别存储，切换站点 SHALL 加载对应历史，SHALL NOT 混入。
 4. 同一站点内新建会话 SHALL 复用该站点 dispatcher 实例上下文。
-5. 本地模型请求 SHALL 走 `LocalLlamaProvider`，SHALL 不发送网络请求。
-6. 密钥池 Key 连续失败 3 次 SHALL 暂移出轮转；轮空时 SHALL 回退首 Key。
-7. 任务断点恢复 SHALL 重放已完成工具结果，SHALL NOT 重复执行已完成工具。
-8. 模型配置（ai_models.json）跨站点共享 SHALL 保持不变。
+5. 密钥池 Key 连续失败 3 次 SHALL 暂移出轮转；轮空时 SHALL 回退首 Key。
+6. 任务断点恢复 SHALL 重放已完成工具结果，SHALL NOT 重复执行已完成工具。
+7. 模型配置（ai_models.json）跨站点共享 SHALL 保持不变。
 
 ## Error Handling
 
@@ -217,8 +185,6 @@ class FileChange {
 |------|------|
 | 模型不支持思考模式 | 界面隐藏/禁用思考开关，提示不支持 |
 | 思考请求超时 | 走现有超时降级切换逻辑 |
-| 本地 GGUF 模型文件缺失/损坏 | 返回「模型文件不可用」，引导重新导入 |
-| 本地模型在非 Android 平台 | 提示「本地模型仅在 Android 可用」 |
 | 任务中断 | 保存 paused 状态，支持从断点恢复 |
 | 密钥池 Key 全部失效 | 回退首 Key 并提示检查密钥 |
 | 旧版无站点对话历史 | 迁移：读入旧文件，首次保存写入站点文件 |
@@ -228,9 +194,8 @@ class FileChange {
 1. **思考模式**：mock OpenAI/DeepSeek 响应含 `reasoning_content`，验证解析与独立渲染；请求体含 `reasoning_effort`。
 2. **多站点隔离**：站点 A 发消息后切站点 B，验证 B 不显示 A 的历史，持久化到不同文件。
 3. **Agent 任务**：mock 工具执行，验证时间线记录、文件变更追踪、断点恢复重放。
-4. **本地模型**：mock FFI 层，验证 generate 参数透传与流式回调。
-5. **密钥池**：mock 失败响应，验证轮转与剔除。
-6. 验证命令：`flutter test`。
+4. **密钥池**：mock 失败响应，验证轮转与剔除。
+5. 验证命令：`flutter test`。
 
 ## References
 
